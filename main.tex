@@ -1,0 +1,224 @@
+\documentclass[11pt,a4paper,oneside]{report}
+
+% ---------- Lingua e font ----------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}   % per scrivere in italiano: [italian]
+\usepackage{lmodern}
+\usepackage{microtype}
+
+% ---------- Layout ----------
+\usepackage[margin=2.5cm,headheight=14pt]{geometry}
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{AEGIS -- An MCP Security Gateway}
+\rhead{Final Report}
+\cfoot{\thepage}
+
+% ---------- Figure, tabelle, diagrammi, codice ----------
+\usepackage{graphicx}
+\graphicspath{{figures/}}
+\usepackage{booktabs,tabularx,longtable,array}
+\usepackage{caption}
+\usepackage{pdflscape}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,shapes.geometric,calc}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single,
+        numbers=left,numberstyle=\tiny,captionpos=b}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\begin{document}
+
+% ==================== FRONTESPIZIO ====================
+\begin{titlepage}
+  \centering
+  {\large Politecnico di Bari\par}
+  \vspace{0.5cm}
+  {\large Software Architecture and Pattern Design\par}
+  \vfill
+  {\Huge\bfseries AEGIS\par}
+  \vspace{0.4cm}
+  {\Large An MCP Security Gateway\par}
+  \vspace{0.8cm}
+  {\large Final Report\par}
+  \vfill
+  {\large Fidanza Michele \quad Laporta Stefano\\[4pt]
+          Totaro Giuseppe \quad Rinaldi Giuseppe\par}
+  \vfill
+  {\large December 2026\par}
+\end{titlepage}
+
+\pagenumbering{roman}
+
+\begin{abstract}
+\end{abstract}
+
+\tableofcontents
+\listoffigures
+\listoftables
+
+\cleardoublepage
+\pagenumbering{arabic}
+
+% ====================================================
+\chapter{Introduction}
+\label{ch:introduction}
+\section{Context and Motivation}
+\section{Problem Statement and Research Question}
+\section{Objectives and Scope}
+\section{Contributions}
+\section{Report Structure}
+
+% ====================================================
+\chapter{State of the Art, Background, and Context}
+\label{ch:background}
+\section{LLM Agents and the Model Context Protocol}
+\section{Prompt Injection and Indirect Prompt Injection}
+\section{Tool Poisoning Attacks}
+\subsection{Threat Model}
+\subsection{Attack Variants}
+\section{Existing Defences}
+\section{Benchmarks and Datasets}
+\section{Gap Analysis and Positioning}
+
+% ====================================================
+\chapter{Methodology}
+\label{ch:methodology}
+\section{Research Approach}
+\section{Software Process}
+\section{Team Organisation and Responsibilities}
+\section{Planning: Gantt Chart and Milestones}
+\section{Development Practices and Tools}
+\section{Risk Management}
+\section{Evaluation Method}
+
+% ====================================================
+\chapter{Requirements, Architecture and Architectural Styles, and Technology Stack}
+\chaptermark{Requirements and Architecture}
+\label{ch:architecture}
+\section{Application Domain, Actors and Challenges}
+\section{Functional Requirements}
+\section{Quality Attributes}
+\subsection{Quality Attribute Scenarios}
+\subsection{Utility Tree}
+\section{Constraints}
+\section{Architectural Styles}
+\subsection{Client--Server}
+\subsection{Pipe-and-Filter}
+\subsection{Layered with Ports and Adapters}
+\subsection{Service-Based}
+\subsection{Traceability between Styles and Quality Attributes}
+\section{Architectural Patterns}
+\subsection{Reference Monitor (PEP/PDP)}
+\subsection{Resilience: Timeouts and Fail-Closed}
+\section{Architectural Views}
+\subsection{Context and Container View (C4)}
+\subsection{Module View}
+\subsection{Component-and-Connector View}
+\subsection{Allocation View}
+\section{Technology Stack}
+\section{Architectural Decision Records}
+
+% ====================================================
+\chapter{Implementation and Design Patterns}
+\label{ch:implementation}
+\section{Repository Structure}
+\section{Interface Contracts}
+\section{Gateway Core}
+\subsection{MCP Proxy}
+\subsection{Interceptor}
+\subsection{Verdict Cache}
+\section{Detection Service}
+\section{Policy Engine}
+\section{Audit Log}
+\section{Design Patterns}
+\subsection{Proxy}
+\subsection{Chain of Responsibility}
+\subsection{Strategy}
+\subsection{Adapter}
+\subsection{Observer}
+\subsection{Cache-Aside (non-GoF)}
+\section{Build, Deployment and Continuous Integration}
+
+% ====================================================
+\chapter{Validation}
+\label{ch:validation}
+\section{Experimental Setup}
+\section{Dataset and Metrics}
+\section{Unit, Contract and Integration Testing}
+\section{Detection Effectiveness}
+\section{Performance Overhead}
+\section{Security, Resilience and Auditability Tests}
+\section{Requirements Traceability}
+\section{Discussion}
+\section{Threats to Validity}
+
+% ====================================================
+\chapter{Conclusions and Future Developments}
+\label{ch:conclusions}
+\section{Summary of Results}
+\section{Answer to the Research Question}
+\section{Limitations}
+\section{Future Developments}
+
+% ==================== BIBLIOGRAFIA ====================
+% Citare nel testo con \cite{chiave}. Tenere solo le fonti realmente citate.
+\cleardoublepage
+\phantomsection
+\addcontentsline{toc}{chapter}{\bibname}
+\begin{thebibliography}{99}
+
+\bibitem{mcp-spec}
+Model Context Protocol, \emph{Specification}.
+\url{https://modelcontextprotocol.io/specification}
+
+\bibitem{greshake2023}
+K. Greshake, S. Abdelnabi, S. Mishra, C. Endres, T. Holz, and M. Fritz,
+``Not what you've signed up for: Compromising Real-World LLM-Integrated
+Applications with Indirect Prompt Injection,'' arXiv:2302.12173, 2023.
+
+\bibitem{invariant2025}
+L. Beurer-Kellner and M. Fischer (Invariant Labs),
+``MCP Security Notification: Tool Poisoning Attacks,'' 2025.
+\url{https://invariantlabs.ai/blog/mcp-security-notification-tool-poisoning-attacks}
+
+\bibitem{cyberark2025}
+S. Kosman (CyberArk Labs),
+``Poison everywhere: No output from your MCP server is safe,'' 2025.
+\url{https://www.cyberark.com/resources/threat-research-blog/poison-everywhere-no-output-from-your-mcp-server-is-safe}
+
+\bibitem{mcptox2025}
+Z. Wang \emph{et al.},
+``MCPTox: A Benchmark for Tool Poisoning Attack on Real-World MCP Servers,''
+arXiv:2508.14925, 2025.
+
+\bibitem{mcpsafetybench2025}
+X. Zong \emph{et al.},
+``MCP-SafetyBench: A Benchmark for Safety Evaluation of Large Language Models
+with Real-World MCP Servers,'' arXiv:2512.15163, 2025.
+
+\bibitem{anderson1972}
+J. P. Anderson, \emph{Computer Security Technology Planning Study},
+ESD-TR-73-51, 1972.
+
+\bibitem{bass2021}
+L. Bass, P. Clements, and R. Kazman,
+\emph{Software Architecture in Practice}, 4th ed. Addison-Wesley, 2021.
+
+\bibitem{gamma1994}
+E. Gamma, R. Helm, R. Johnson, and J. Vlissides,
+\emph{Design Patterns: Elements of Reusable Object-Oriented Software}.
+Addison-Wesley, 1994.
+
+\end{thebibliography}
+
+% ==================== APPENDICI (facoltative) ====================
+% \appendix
+% \chapter{Architectural Decision Records}
+% \chapter{Reproducing the Evaluation}
+
+\end{document}
