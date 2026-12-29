@@ -54,8 +54,8 @@
 
 \pagenumbering{roman}
 
-\begin{abstract}
-\end{abstract}
+% \begin{abstract}
+% \end{abstract}
 
 \tableofcontents
 \listoffigures
@@ -67,34 +67,302 @@
 % ====================================================
 \chapter{Introduction}
 \label{ch:introduction}
+
 \section{Context and Motivation}
+Large Language Model (LLM) agents increasingly rely on external tools to act
+on behalf of their users. The Model Context Protocol (MCP)~\cite{mcp-spec}
+standardises this interaction: each server advertises its tools through a name,
+a natural-language description and a parameter schema, which the host
+application places in the context of the model. Since the model reads this text
+as part of its instructions, an untrusted server can exploit it to influence
+the agent's behaviour.
+
 \section{Problem Statement and Research Question}
+In a \emph{tool poisoning} attack~\cite{invariant2025}, malicious instructions
+are hidden in a tool descriptor, a form of indirect prompt
+injection~\cite{greshake2023}. They can steer the agent towards actions the user
+never requested, even if the poisoned tool is never invoked. This leads to the
+following research question:
+
+\begin{quote}
+\emph{Can a protocol-level mediation layer block poisoned tool descriptors with
+an acceptable false-positive rate and latency overhead?}
+\end{quote}
+
 \section{Objectives and Scope}
+This project designs and implements AEGIS, a security gateway placed between
+the agent and the MCP servers. Its objectives are to:
+\begin{itemize}
+  \item inspect every tool descriptor before it reaches the model;
+  \item apply a deterministic policy that allows, denies or quarantines each tool;
+  \item record every decision in a tamper-evident audit log;
+  \item evaluate detection effectiveness and latency overhead in a
+        reproducible way.
+\end{itemize}
+The scope is a minimum viable product focused on tool descriptors. External
+anchoring of the audit log and per-server overrides of the fail-closed default
+are left to future work.
+
 \section{Contributions}
+The main contributions of this work are:
+\begin{itemize}
+  \item an architecture based on the reference monitor principle, which
+        separates the component proposing a verdict from the one taking the
+        decision;
+  \item a gateway written in Go that mediates MCP traffic without requiring
+        changes to hosts or servers;
+  \item a detection pipeline combining heuristic rules with a machine learning
+        classifier;
+  \item a containerised environment to reproduce the evaluation.
+\end{itemize}
+
 \section{Report Structure}
+Chapter~\ref{ch:background} presents the background and the state of the art.
+Chapter~\ref{ch:methodology} describes the methodology.
+Chapter~\ref{ch:architecture} covers requirements, architecture and technology
+stack, while Chapter~\ref{ch:implementation} discusses the implementation and
+the design patterns. Chapter~\ref{ch:validation} reports the validation, and
+Chapter~\ref{ch:conclusions} draws conclusions and outlines future developments.
 
 % ====================================================
 \chapter{State of the Art, Background, and Context}
 \label{ch:background}
+
 \section{LLM Agents and the Model Context Protocol}
+MCP connects LLM host applications to external servers through JSON-RPC
+messages, carried over stdio or Streamable HTTP~\cite{mcp-spec}. A client
+discovers the available tools with \texttt{tools/list} and invokes them with
+\texttt{tools/call}. The descriptors returned at discovery time enter the
+model's context, so third-party metadata crosses a trust boundary before any
+tool is executed.
+
 \section{Prompt Injection and Indirect Prompt Injection}
+LLM-integrated applications blur the line between data and instructions. In
+indirect prompt injection, the attacker does not address the model directly but
+plants instructions in content that the application later
+processes~\cite{greshake2023}.
+
 \section{Tool Poisoning Attacks}
-\subsection{Threat Model}
-\subsection{Attack Variants}
+Tool poisoning applies this principle to tool metadata: the instructions are
+hidden in a descriptor, often invisible to the user but visible to the
+model~\cite{invariant2025}. The relevant variants are:
+\begin{itemize}
+  \item \textbf{description and schema poisoning}: the payload can be placed
+        in any part of the tool schema, not only in the
+        description~\cite{cyberark2025};
+  \item \textbf{shadowing}: the descriptor of a malicious server alters how
+        the agent uses the tools of a trusted one~\cite{invariant2025,song2025};
+  \item \textbf{rug pull}: a descriptor changes after it has been approved by
+        the user~\cite{invariant2025}.
+\end{itemize}
+
 \section{Existing Defences}
+Defences act at three levels. \emph{Scanners} such as MCP-Scan inspect tool
+metadata to report suspicious content~\cite{invariant2025}. Static rules are
+readable but brittle: on MCP tool descriptions, an unmodified YARA baseline
+reached only 20.83\% recall~\cite{mattsson2026}. Semantic rewriting of poisoned
+tools also evades scanners, with evasion rates close to 89\% against MCP-Scan
+in some settings~\cite{he2025}.
+
+\emph{Agent-side defences} act on the model or on the agent's control flow,
+through structured queries~\cite{chen2024struq}, preference
+optimisation~\cite{chen2024secalign} or a separation of control and data
+flows~\cite{debenedetti2025}. They require changes to the model or to the agent.
+
+\emph{Intermediaries} mediate protocol traffic. MCP Guardian adds
+authentication, rate limiting, logging and pattern-based filtering of tool
+calls~\cite{kumar2025}. MCP-Guard combines static scanning, neural detection
+and LLM arbitration~\cite{xing2025}. Wang et al.\ enforce rules on each tool
+call and keep a hash-chained audit log, but leave injection through tool
+descriptors out of scope~\cite{wang2026}.
+
+Machine learning classifiers are a promising complement to rules: fine-tuned
+BERT and linear SVC models reported perfect binary scores on MCP
+descriptions~\cite{mattsson2026}. The result should be read with caution, since
+all malicious samples come from a single benchmark and adaptive attackers were
+not considered.
+
 \section{Benchmarks and Datasets}
+MCPTox is built on 45 real-world MCP servers and 353 tools, with 1,312 malicious
+test cases; attack success rates on the evaluated agents reach
+72.8\%~\cite{mcptox2025}. MCP-SafetyBench extends the evaluation to multi-turn
+tasks and to attacks on servers, hosts and users~\cite{mcpsafetybench2025}.
+
 \section{Gap Analysis and Positioning}
+The works above suggest that rules alone are easy to evade, agent-side defences
+require access to the model or the agent, and several intermediaries focus on
+tool invocation. AEGIS positions itself at \emph{discovery time}: it acts as a
+reference monitor~\cite{anderson1972} on \texttt{tools/list}, so that a
+suspicious descriptor can be removed before it reaches the model. It combines
+heuristics with a classifier, leaves the final decision to a separate
+deterministic policy, denies by default when the detector fails, following the
+principle of fail-safe defaults~\cite{saltzer1975}, and records decisions in a
+hash-chained log. This combination is an engineering contribution rather than a
+new detection technique. Injections in tool outputs and poisoning of the
+agent's memory are outside its scope.
 
 % ====================================================
 \chapter{Methodology}
 \label{ch:methodology}
+
 \section{Research Approach}
+The project follows a design-and-evaluate approach: the analysis of the
+literature identifies the problem and the gap, quality attributes drive the
+architecture, a prototype implements it, and measurements on the prototype are
+used to answer the research question of Chapter~\ref{ch:introduction}.
+
 \section{Software Process}
+We adopted an iterative and incremental process with short iterations. The
+interfaces between components were treated as the first deliverable, so that
+each member could develop against stubs without waiting for the others. A
+feature freeze separates development from integration testing, evaluation and
+documentation.
+
 \section{Team Organisation and Responsibilities}
+The work was split into four balanced workstreams, one per module, deliberately
+following Conway's law: the structure of the team mirrors the structure of the
+system. Each member had a distinct responsibility, a clear owner role and a
+well-defined area of the repository (Table~\ref{tab:workstreams}).
+
+\begin{table}[htbp]
+  \centering
+  \begin{tabularx}{\textwidth}{@{}llX@{}}
+    \toprule
+    \textbf{Workstream} & \textbf{Owner} & \textbf{Responsibility} \\
+    \midrule
+    Gateway core & Laporta S. & MCP proxy, interceptor, verdict cache \\
+    Detection & Fidanza M. & Heuristics, classifier, detection service API \\
+    Policy and audit & Rinaldi G. & Policy engine integration, decision logic,
+      hash-chained log \\
+    Infrastructure and evaluation & Totaro G. & Docker Compose, CI, benchmark
+      import, MCP servers, evaluation harness \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Workstreams and responsibilities.}
+  \label{tab:workstreams}
+\end{table}
+
+This division lets each member work consciously within their own boundaries,
+without altering the sections owned by others. Modules communicate only through
+agreed interfaces and schemas; a change to a shared contract affects more than
+one owner and therefore has to be agreed before it is implemented. The goal is
+to reduce overlapping edits and keep Git merge and rebase operations as clean as
+possible.
+
 \section{Planning: Gantt Chart and Milestones}
+Work started at the beginning of November 2026, with the closure of both code
+and documentation set for 30 December. Figure~\ref{fig:gantt} shows the plan
+and Table~\ref{tab:milestones} the milestones.
+
+\begin{figure}[htbp]
+  \centering
+  % unita' x = 1 settimana (da lunedi' 2/11/2026)
+  \begin{tikzpicture}[x=1.05cm,y=0.55cm,font=\footnotesize]
+    \foreach \i/\d in {0/2 Nov,1/9 Nov,2/16 Nov,3/23 Nov,4/30 Nov,5/7 Dec,
+                       6/14 Dec,7/21 Dec,8/28 Dec}
+      { \node[anchor=south,font=\scriptsize] at (\i+0.5,0) {\d};
+        \draw[gray!30] (\i,0) -- (\i,-9.4); }
+    \draw[gray!30] (9,0) -- (9,-9.4);
+    \foreach \r/\n/\a/\b in {
+        1/{Analysis and literature review}/0/2,
+        2/{Architectural design}/1/4,
+        3/{Repository, CI and contracts}/3/4.15,
+        4/{Gateway core}/4/7,
+        5/{Detection service}/4/7,
+        6/{Policy and audit}/4/7,
+        7/{Infrastructure and harness}/4/7,
+        8/{Integration, testing, evaluation}/5/8.45,
+        9/{Documentation and final review}/6/8.45}
+      { \node[anchor=east] at (-0.1,-\r+0.3) {\n};
+        \fill[blue!55] (\a,-\r+0.05) rectangle (\b,-\r+0.55); }
+  \end{tikzpicture}
+  \caption{Project schedule (weeks starting on Monday).}
+  \label{fig:gantt}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \begin{tabularx}{\textwidth}{@{}llX@{}}
+    \toprule
+    \textbf{ID} & \textbf{Date} & \textbf{Expected outcome} \\
+    \midrule
+    M1 & 30 November & Interface schemas agreed and versioned; Compose
+         environment and CI active \\
+    M2 & 13 December & First end-to-end flow: discovery, verdict, decision,
+         audit \\
+    M3 & 20 December & Feature freeze: only fixes and measurements afterwards \\
+    M4 & 27 December & First benchmark results and complete draft of the
+         report \\
+    M5 & 30 December & Final code, documentation and repository \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Milestones.}
+  \label{tab:milestones}
+\end{table}
+
 \section{Development Practices and Tools}
+Git is used for version control and Docker Compose provides the same execution
+environment to every member. The main practices are:
+\begin{itemize}
+  \item short-lived feature branches, one per task, scoped to a single module;
+  \item rebase of each personal branch on the updated main branch before
+        integration, so that conflicts are solved by the author of the change;
+        branches shared with others are not rewritten;
+  \item integration into the main branch through reviewed pull requests;
+  \item continuous integration running tests, the Go race detector and the
+        checks on dependency rules.
+\end{itemize}
+
 \section{Risk Management}
+The two most significant risks are integration and scalability. The codebase is
+large for a four-person team and a short schedule: it spans several services,
+two languages, shared schemas and a container topology. Modules that pass their
+own tests may still fail together, because of mismatched contracts, timeouts or
+network configuration.
+
+The gateway is also infrastructure code on the path of every MCP message, so it
+must scale well. It is a potential bottleneck and single point of failure;
+concurrent sessions expose it to data races and resource leaks; a slow detector
+can cause requests to pile up. Scaling out is not immediate either: an in-memory
+verdict cache is local to each instance, and a hash-chained log needs a single
+ordering of events. Table~\ref{tab:risks} summarises the main risks.
+
+\begin{table}[htbp]
+  \centering
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.6cm}cc>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{Risk} & \textbf{Prob.} & \textbf{Impact} & \textbf{Mitigation} \\
+    \midrule
+    Integration failures between modules & High & High &
+      Early contracts, contract tests, stubs, early end-to-end flow, CI \\
+    Gateway as a performance bottleneck & Medium & High &
+      No detection on \texttt{tools/call}, verdict caching, timeouts,
+      latency measurements \\
+    Concurrency defects and resource leaks & Medium & High &
+      Race detector, explicit cancellation, small core \\
+    Limited horizontal scalability & Medium & Medium &
+      Single instance in the prototype; limitation stated explicitly \\
+    Detector accuracy & Medium & High &
+      Heuristics plus classifier, fail-closed default, separate test data \\
+    MCP SDK and protocol evolution & Medium & Medium &
+      Protocol isolated behind adapters, pinned versions \\
+    Schedule overrun & High & High &
+      Minimum viable scope, feature freeze \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Main project risks (qualitative assessment).}
+  \label{tab:risks}
+\end{table}
+
 \section{Evaluation Method}
+The prototype is evaluated on a labelled set of benign and poisoned tool
+descriptors, kept separate from the data used to train or tune the detector.
+Detection is measured through precision, recall and false-positive rate. The
+cost of mediation is measured as 95th percentile latency, comparing the gateway
+with a direct connection and distinguishing cache hits from misses. Functional
+tests verify the fail-closed behaviour, network isolation and the detection of
+tampering in the audit log. Dependencies are pinned and the environment is
+containerised to make the runs repeatable.
 
 % ====================================================
 \chapter{Requirements, Architecture and Architectural Styles, and Technology Stack}
@@ -191,6 +459,42 @@ S. Kosman (CyberArk Labs),
 ``Poison everywhere: No output from your MCP server is safe,'' 2025.
 \url{https://www.cyberark.com/resources/threat-research-blog/poison-everywhere-no-output-from-your-mcp-server-is-safe}
 
+\bibitem{song2025}
+H. Song \emph{et al.}, ``Beyond the Protocol: Unveiling Attack Vectors in the
+Model Context Protocol (MCP) Ecosystem,'' arXiv:2506.02040, 2025.
+
+\bibitem{mattsson2026}
+T. Mattsson, S. Nyberg, A. Borg, and R. Britto, ``Machine Learning-Based
+Detection of MCP Attacks,'' arXiv:2604.10534, 2026.
+
+\bibitem{he2025}
+P. He, C. Li, B. Zhao, T. Du, and S. Ji, ``Automatic Red Teaming LLM-based
+Agents with Model Context Protocol Tools,'' arXiv:2509.21011, 2025.
+
+\bibitem{chen2024struq}
+S. Chen, J. Piet, C. Sitawarin, and D. Wagner, ``StruQ: Defending Against
+Prompt Injection with Structured Queries,'' arXiv:2402.06363, 2024.
+
+\bibitem{chen2024secalign}
+S. Chen \emph{et al.}, ``SecAlign: Defending Against Prompt Injection with
+Preference Optimization,'' arXiv:2410.05451, 2024.
+
+\bibitem{debenedetti2025}
+E. Debenedetti \emph{et al.}, ``Defeating Prompt Injections by Design,''
+arXiv:2503.18813, 2025.
+
+\bibitem{kumar2025}
+S. Kumar \emph{et al.}, ``MCP Guardian: A Security-First Layer for Safeguarding
+MCP-Based AI Systems,'' arXiv:2504.12757, 2025.
+
+\bibitem{xing2025}
+W. Xing \emph{et al.}, ``MCP-Guard: A Multi-Stage Defense-in-Depth Framework for
+Securing Model Context Protocol in Agentic AI,'' arXiv:2508.10991, 2025.
+
+\bibitem{wang2026}
+S. Wang, S. Zhu, and R. Li, ``Runtime Policy Enforcement for MCP-Based LLM
+Agents,'' \emph{Electronics}, vol.~15, no.~13, art.~2829, 2026.
+
 \bibitem{mcptox2025}
 Z. Wang \emph{et al.},
 ``MCPTox: A Benchmark for Tool Poisoning Attack on Real-World MCP Servers,''
@@ -204,6 +508,10 @@ with Real-World MCP Servers,'' arXiv:2512.15163, 2025.
 \bibitem{anderson1972}
 J. P. Anderson, \emph{Computer Security Technology Planning Study},
 ESD-TR-73-51, 1972.
+
+\bibitem{saltzer1975}
+J. H. Saltzer and M. D. Schroeder, ``The Protection of Information in Computer
+Systems,'' \emph{Proceedings of the IEEE}, vol.~63, no.~9, pp.~1278--1308, 1975.
 
 \bibitem{bass2021}
 L. Bass, P. Clements, and R. Kazman,
