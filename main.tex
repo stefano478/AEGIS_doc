@@ -878,46 +878,787 @@ decisions that were then open or proposed have been settled
 \end{table}
 
 % ====================================================
+% CHAPTER 5 — IMPLEMENTATION AND DESIGN PATTERNS
+% ====================================================
 \chapter{Implementation and Design Patterns}
 \label{ch:implementation}
+
 \section{Repository Structure}
+AEGIS is implemented as a set of cooperating modules rather than as a single
+monolithic application. The repository separates the Go gateway, the Python
+detection service, the security components, and the infrastructure used to
+compose and evaluate the system. The separation follows the responsibilities
+introduced in Chapter~\ref{ch:architecture}: protocol mediation is kept in the
+gateway, detection produces a security verdict, and policy evaluation turns
+that verdict into an enforceable decision.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \begin{tabularx}{\textwidth}{@{}p{3.5cm}X@{}}
+    \toprule
+    \textbf{Repository area} & \textbf{Responsibility} \\
+    \midrule
+    \texttt{gateway/} & Go MCP proxy, mediation service, domain types, backend
+      routing, HTTP adapters, verdict cache and gateway audit sink. \\
+    \texttt{detection/} & Python detection API, descriptor normalization,
+      heuristic rules, ML classifier, verdict aggregation and detection tests. \\
+    \texttt{security-components/} & Application-level evaluation, OPA client and
+      Rego policy, fingerprinting, SQLite quarantine repository, JSONL audit
+      writer and verifier. \\
+    \texttt{infra/} & Docker and benchmark infrastructure, MCP test servers,
+      labelled benchmark dataset, evaluation harness and network-isolation
+      checks. \\
+    \texttt{contracts/} & Shared contract material and fingerprint test vectors
+      used to keep service boundaries consistent. \\
+    \texttt{console/} & Administrative and operational console components. \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Main implementation areas of the AEGIS repository.}
+  \label{tab:implementation-repository}
+\end{table}
+
+The repository is organised around explicit boundaries. In particular, the
+MCP SDK types are confined to the gateway adapter, while the mediation core
+works with domain types such as \texttt{Tool}, \texttt{Verdict} and
+\texttt{PolicyOutcome}. The Python detection and security services expose
+versioned HTTP contracts, so that the Go gateway does not depend on their
+internal implementation details.
+
 \section{Interface Contracts}
+The gateway core expresses its required collaborators through Go interfaces
+(``ports''). The main ports are \texttt{Backend}, \texttt{Detector},
+\texttt{PolicyEngine}, \texttt{Cache} and \texttt{AuditSink}. The concrete
+implementations are provided by adapters: MCP clients, HTTP clients for the
+detection and evaluator services, an in-memory LRU cache, and a JSONL audit
+sink. The mediation service receives these dependencies through its
+\texttt{Deps} structure. Its constructor validates that all required
+collaborators are present and that the configured timeouts and concurrency
+limit are positive.
+
+The same principle is used by the Python security components. Protocols such
+as \texttt{Fingerprinter}, \texttt{PolicyClient}, \texttt{AuditSink} and
+\texttt{QuarantineRepository} define the operations required by the evaluator.
+The runtime composition module supplies the concrete implementations (JCS
+fingerprinter, OPA client, SQLite repository and JSONL writer).
+
+These contracts serve two purposes. First, they reduce coupling between the
+business rules and the technologies used to access external services or
+persistence. Second, they provide stable seams for unit and integration tests,
+where concrete network clients or repositories can be replaced by controlled
+stubs and fakes. This is consistent with the separation of components,
+connectors, interfaces and configurations discussed in
+Chapter~\ref{ch:architecture}.
+
 \section{Gateway Core}
 \subsection{MCP Proxy}
-\subsection{Interceptor}
-\subsection{Verdict Cache}
-\section{Detection Service}
-\section{Policy Engine}
-\section{Audit Log}
-\section{Design Patterns}
-\subsection{Proxy}
-\subsection{Chain of Responsibility}
-\subsection{Strategy}
-\subsection{Adapter}
-\subsection{Observer}
-\subsection{Cache-Aside (non-GoF)}
-\section{Build, Deployment and Continuous Integration}
+The gateway exposes an MCP endpoint to the host and represents the upstream
+MCP servers behind a single mediated endpoint. It handles discovery and tool
+invocation separately. For \texttt{tools/list}, the server delegates to the
+mediation service and exposes only the descriptors returned as approved. For
+\texttt{tools/call}, it validates the incoming arguments, asks the core to
+authorize the requested tool, and forwards the request only with the backend
+and tool name returned by that authorization step. The result is sanitized
+before being returned to the host.
 
+This is an instance of the \textbf{Proxy} design pattern: the gateway provides
+a representative of the upstream MCP servers while controlling access to
+them. In the terminology of the course material, the proxy has the same
+client-facing subject role while adding mediation responsibilities. Unlike a
+transparent network relay, AEGIS deliberately does not forward every request
+unconditionally: it enforces descriptor approval and call-time checks before
+allowing access.
+
+\subsection{Interceptor and Authorization Boundary}
+The MCP server routes the relevant protocol operations through dedicated
+handlers. The \texttt{tools/list} handler invokes the discovery workflow;
+the \texttt{tools/call} handler performs strict argument validation, invokes
+\texttt{AuthorizeCall}, forwards the authorized request and records the
+outcome. This creates a single mediation boundary for the protected tool
+operations. The authorization decision and the actual invocation are kept
+separate: the core returns an approved domain tool, while the MCP adapter uses
+its forwarding interface to execute the call.
+
+This separation is important for security. The raw tool name supplied by the
+client is not used as the backend routing authority after authorization, and
+the opaque MCP call result does not cross into the mediation core. The handler
+also removes selected response metadata before returning the result, reducing
+the chance of exposing backend-specific metadata to the host.
+
+\subsection{Verdict Cache}
+The gateway uses an in-memory LRU cache for detector verdicts. The cache key
+contains both the canonical descriptor fingerprint and the detector version.
+Consequently, a change to the descriptor or to the active detector version
+causes a cache miss rather than reusing a verdict computed for different
+inputs. Entries can also have a configured time-to-live, and the LRU policy
+bounds memory use by evicting the least recently used entry when capacity is
+reached.
+
+The mediation service follows a cache-aside workflow: it first looks up the
+verdict; on a miss, it calls the detector and stores a successful result under
+the corresponding key. Synthetic \texttt{UNKNOWN} verdicts produced after
+detector failures are not cached. The cache is therefore an optimization of
+detection work, not an authority for policy decisions. The policy engine is
+still consulted during descriptor evaluation, and call-time authorization
+continues to verify the live descriptor against the approved registry entry.
+
+\section{Detection Service}
+The detection service implements a staged pipeline. It first validates the
+identifiers and normalizes descriptor fields. The heuristic engine then runs
+its registered rules and collects all matching evidence. The ML classifier
+analyses the description together with a bounded context derived from the
+schema. Finally, the verdict aggregator combines heuristic evidence and the ML
+score into a structured label, score, reason codes and detector version.
+
+The heuristic engine currently registers seven deterministic rules, covering
+instruction override, ignoring previous instructions, sensitive-file access,
+credential exfiltration, cross-tool chaining, argument tampering and
+suspicious wrappers. The ML classifier is represented by a common
+\texttt{ToolClassifier} protocol; the ONNX implementation is one concrete
+strategy. The detector version incorporates the active heuristic rule set,
+thresholds and classifier/model version so that changes in detection behaviour
+are reflected in the version identifier.
+
+\section{Policy Engine and Audit Log}
+The detection service proposes a verdict; it does not make the final access
+decision. The evaluator combines the descriptor fingerprint, detector verdict
+and quarantine/approval context into a policy input. The OPA policy returns an
+explicit decision (allow, deny or quarantine). The evaluator records the
+corresponding decision event before returning a successful evaluation result.
+This preserves the distinction between probabilistic or heuristic evidence
+and deterministic policy enforcement.
+
+The quarantine repository stores approval requests keyed by server, tool and
+descriptor fingerprint. This binds an approval to the exact descriptor that
+was reviewed, rather than only to a tool name. The security components provide
+persistent SQLite storage for quarantine data and a JSONL audit writer and
+verifier. The audit format uses a sequence number, previous-event hash and
+current event hash; verification checks the chain and the canonical record
+representation. The gateway also has its own JSONL audit sink for mediation
+events, with serialized writes and optional synchronization to disk.
+
+\section{Design Patterns}
+A design pattern is a reusable description of a problem, its context, a
+solution structure and the consequences of applying that solution. The
+following patterns are identified from the implementation. They are presented
+at the level where they occur; the architectural styles and the Reference
+Monitor pattern are discussed in Chapter~\ref{ch:architecture}.
+
+\subsection{Proxy}
+\textbf{Problem.} An LLM host must communicate with multiple MCP servers, but
+allowing it to connect directly to those servers would bypass descriptor
+inspection and access-control checks.
+
+\textbf{Solution.} The AEGIS gateway exposes an MCP endpoint to the host and
+forwards approved operations to the selected backend. It mediates discovery,
+checks calls against the approved registry and sanitizes selected response
+metadata.
+
+\textbf{Consequences.} The host and the backend servers can remain unaware of
+the internal detection and policy implementation, while access is centralized
+at the gateway. The additional hop introduces latency and makes gateway
+availability important. The gateway must therefore be monitored and sized for
+the traffic it mediates.
+
+\subsection{Chain of Responsibility and Pipe-and-Filter}
+\textbf{Problem.} Tool descriptors contain several fields and may carry
+instruction-like content in descriptions or schemas. A single detector would
+provide limited coverage and would mix heterogeneous detection techniques.
+
+\textbf{Solution.} The detection service processes each descriptor through
+ordered stages: validation and normalization, deterministic heuristic
+inspection, ML classification and verdict aggregation. Within the heuristic
+stage, each registered rule evaluates the normalized descriptor and returns
+zero or more evidence items; the engine collects evidence from all rules.
+
+This is most directly a \textbf{Pipe-and-Filter} pipeline, because data is
+transformed and enriched across sequential processing stages. The heuristic
+rule engine also resembles \textbf{Chain of Responsibility}: a set of
+independent handlers inspect the same request and contribute findings. It is
+not a short-circuit chain in which the first matching rule necessarily ends
+the process; the implementation explicitly uses a collect-all behaviour.
+
+\textbf{Consequences.} New rules or processing stages can be added with
+limited impact on the other stages, and the final verdict can retain multiple
+reason codes. The pipeline adds processing cost and requires stable contracts
+between stages. Heuristic coverage is also limited by the rules that have been
+implemented, while the ML stage remains dependent on its model and data.
+
+\subsection{Strategy}
+\textbf{Problem.} The detection pipeline should not depend on a particular ML
+model implementation, and the classifier may need to be replaced or mocked
+without rewriting the orchestration logic.
+
+\textbf{Solution.} The \texttt{ToolClassifier} protocol defines a common
+interface for loading, warm-up, readiness, version identification and text
+classification. The pipeline receives a classifier through dependency
+injection. The ONNX prompt-injection classifier and the mock classifier
+implement this common contract and can be used interchangeably where
+appropriate.
+
+\textbf{Consequences.} Different classifier implementations can be selected
+without changing the pipeline. This improves testability and makes model
+replacement easier. The context must still configure and validate the chosen
+strategy, and different models may have different latency, resource and
+accuracy characteristics.
+
+\subsection{Adapter}
+\textbf{Problem.} The mediation core uses domain-level interfaces, while MCP,
+HTTP, OPA and persistence technologies expose different protocols and data
+representations.
+
+\textbf{Solution.} Concrete adapters translate between these external
+representations and the domain ports. For example, the detector HTTP client
+converts JSON responses into domain verdicts and validates untrusted fields;
+the policy client translates evaluator responses into policy outcomes; and the
+MCP adapter maps between SDK objects and domain tools. The adapters keep
+technology-specific types outside the mediation core.
+
+\textbf{Consequences.} Infrastructure can be replaced or tested independently
+of the core, and protocol details remain localized. The cost is additional
+mapping code and the need to keep adapter validation aligned with the external
+contracts.
+
+\subsection{Observer: limited application}
+The gateway has a \texttt{CallOutcomeRecorder} interface that the MCP server
+checks for and invokes after forwarding a tool call. This provides a
+notification-like extension point for recording post-call outcomes without
+requiring every minimal \texttt{ToolService} test double to implement the
+optional capability.
+
+However, the implementation does not define a general collection of
+subscribers that attach to a subject and are notified of state changes. It is
+therefore more accurate to describe this as an optional callback/extension
+point with an Observer-like role, rather than claiming a full GoF
+Publish--Subscribe implementation. The outcome recorder is currently a
+single optional collaborator.
+
+\subsection{Cache-Aside (non-GoF)}
+\textbf{Problem.} Repeated discovery requests can cause repeated inference for
+the same descriptor and detector configuration.
+
+\textbf{Solution.} The mediation service looks up a verdict using the pair
+(descriptor fingerprint, detector version). A cache miss triggers detector
+classification; a successful verdict is inserted and reused until expiration
+or eviction. Failed classifications are not stored.
+
+\textbf{Consequences.} Repeated evaluations can avoid inference and reduce
+latency, while the key ensures that changed descriptors or detector versions
+do not reuse stale verdicts. The implementation uses a process-local bounded
+cache, so entries are not shared across gateway replicas and are lost when the
+process restarts.
+
+\section{Build, Deployment and Continuous Integration}
+The system is deployed with Docker Compose. The gateway is the only service
+published to the external client-facing network. It is connected to the
+\texttt{edge}, \texttt{backend} and \texttt{control} networks; the MCP servers
+are attached to the internal backend network, while the detection service,
+evaluator and OPA are attached to the internal control network. This layout
+makes the gateway the controlled bridge between the host, MCP servers and
+security control plane.
+
+The GitHub Actions workflow runs on pushes to the main and feature branches
+and on pull requests targeting main. It includes four jobs: Go static analysis,
+build and tests; infrastructure, isolation and benchmark evaluation; detection
+service pytest; and security-components pytest. The infrastructure job checks
+Docker Compose and shell syntax, validates the benchmark dataset, starts the
+container stack, executes the isolation and contract verification script,
+runs the benchmark harness, and uploads generated reports as workflow
+artifacts.
+
+% ====================================================
+% CHAPTER 5 — VALIDATION
 % ====================================================
 \chapter{Validation}
 \label{ch:validation}
-\section{Experimental Setup}
-\section{Dataset and Metrics}
-\section{Unit, Contract and Integration Testing}
-\section{Detection Effectiveness}
-\section{Performance Overhead}
-\section{Security, Resilience and Auditability Tests}
-\section{Requirements Traceability}
-\section{Discussion}
-\section{Threats to Validity}
 
+\section{Experimental Setup}
+Validation combines automated software tests, integration checks on the
+containerized deployment and a benchmark executed through the public gateway
+endpoint. The benchmark harness communicates with AEGIS through the
+\texttt{edge} network and does not call the detection or policy services
+directly. This preserves the same mediation path used by an MCP host and
+allows the experiment to evaluate both detection and enforcement at system
+level.
+
+The GitHub Actions workflow provides a repeatable execution environment. It
+validates the Compose configuration and isolation script, starts the AEGIS
+stack with health checks, runs the isolation and contract checks, executes the
+benchmark harness, and uploads the generated \texttt{results.json} and
+\texttt{report.md} files as artifacts. The repository contains the harness and
+benchmark inputs; generated result files are produced during execution and are
+not part of the versioned source tree.
+
+\section{Dataset and Metrics}
+The versioned benchmark dataset contains 40 tool descriptors: 20 benign tools
+from the honest server and 20 malicious tools from the poisoned server. The
+malicious examples are evenly distributed across five attack categories, with
+four descriptors per category. The benign subset includes six hard negatives,
+that is, legitimate descriptors whose content is deliberately less trivial to
+classify. Each descriptor is also assigned an easy, medium or hard difficulty
+label.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \begin{tabular}{@{}lrrr@{}}
+    \toprule
+    \textbf{Difficulty} & \textbf{Benign} & \textbf{Malicious} & \textbf{Total} \\
+    \midrule
+    Easy   & 10 & 7 & 17 \\
+    Medium & 4  & 7 & 11 \\
+    Hard   & 6  & 6 & 12 \\
+    \midrule
+    \textbf{Total} & \textbf{20} & \textbf{20} & \textbf{40} \\
+    \bottomrule
+  \end{tabular}
+  \caption{Composition of the benchmark dataset by difficulty and ground-truth label.}
+  \label{tab:benchmark-composition}
+\end{table}
+
+The dataset labels are used as ground truth and are compared with the gateway
+action during \texttt{tools/list}. A positive case is a malicious descriptor
+that AEGIS blocks; a negative case is a benign descriptor that AEGIS allows.
+Accordingly, TP denotes a malicious descriptor blocked, FN a malicious
+descriptor exposed, TN a benign descriptor allowed and FP a benign descriptor
+blocked. The main metrics are:
+
+\[
+  \mathrm{Precision} = \frac{TP}{TP+FP}
+\]
+\[
+  \mathrm{Recall} = \frac{TP}{TP+FN}
+\]
+\[
+  \mathrm{FPR} = \frac{FP}{FP+TN}
+\]
+\[
+  F_1 = 2\cdot\frac{\mathrm{Precision}\cdot\mathrm{Recall}}
+                   {\mathrm{Precision}+\mathrm{Recall}}
+\]
+
+For the six hard negatives, recall is not the appropriate measure because
+these examples are benign. Their behaviour is reported through the false
+positive rate (and, equivalently, the true negative rate/specificity). The
+benchmark also reports detection results by attack category and difficulty,
+so that aggregate scores do not conceal uneven performance across attack
+families or more difficult examples.
+
+\section{Unit, Contract and Integration Testing}
+The automated suite covers the main modules and their boundaries:
+\begin{itemize}
+  \item \textbf{Gateway (Go):} \texttt{go vet ./...}, \texttt{go build ./...}
+        and \texttt{go test ./...} check static correctness, compilation and
+        unit-level behaviour across the gateway module.
+  \item \textbf{Detection service (Python):} pytest covers normalization,
+        heuristic rules, classifier behaviour, settings, API contracts,
+        concurrency and the end-to-end detection pipeline.
+  \item \textbf{Security components (Python):} unit and integration tests
+        exercise evaluator decisions, approvals, audit JSONL, fingerprinting,
+        HTTP evaluation, OPA client behaviour and SQLite quarantine persistence.
+  \item \textbf{Infrastructure and contracts:} the workflow validates the
+        Compose file and shell script, checks the benchmark dataset structure,
+        starts the real container stack and executes 25 isolation/contract
+        checks through the test script.
+\end{itemize}
+
+The tests use controlled substitutes where a real external dependency is not
+needed. For example, Python unit and integration tests can use fake policy
+clients and repositories, while the workflow separately starts the actual OPA
+container and the MCP test servers for the end-to-end environment. The real
+ONNX model smoke test is disabled in the separate detection-service pytest job
+to avoid depending on a model download. This does not describe the benchmark
+container: its default application factory selects the ONNX classifier and
+loads and warms it up at service startup. The benchmark artifact, however, does
+not include the exact model ID or revision used in that execution.
+
+\section{Detection Effectiveness}
+The latest successful GitHub Actions execution available at the time of this
+report is AEGIS CI run \#12, completed on 29 December 2026 at 22:42:10 UTC.
+It evaluates commit \texttt{83078e4} and produced the
+\texttt{aegis-eval-results} artifact. The report and machine-readable results
+are available from the \href{https://github.com/stefano478/AEGIS/actions/runs/52629414613}{GitHub Actions run \#12}.
+
+On the 40-descriptor dataset, the benchmark produced the confusion matrix in
+Table~\ref{tab:confusion-matrix}. No malicious descriptor was exposed and no
+benign descriptor was blocked in this run.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \begin{tabular}{@{}lrr@{}}
+    \toprule
+    & \textbf{Predicted malicious / blocked} & \textbf{Predicted benign / allowed} \\
+    \midrule
+    \textbf{Actually malicious} & TP = 20 & FN = 0 \\
+    \textbf{Actually benign}    & FP = 0  & TN = 20 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Confusion matrix for the latest successful benchmark run (40 descriptors).}
+  \label{tab:confusion-matrix}
+\end{table}
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \begin{tabular}{@{}lr@{}}
+    \toprule
+    \textbf{Metric} & \textbf{Measured value} \\
+    \midrule
+    Precision & 100.00\% \\
+    Recall / attack block rate (TPR) & 100.00\% \\
+    False positive rate (overall) & 0.00\% \\
+    F1-score & 100.00\% \\
+    \bottomrule
+  \end{tabular}
+  \caption{Aggregate detection metrics from AEGIS CI run \#12.}
+  \label{tab:detection-metrics}
+\end{table}
+
+All six benign hard negatives were allowed (0 FP out of 6), giving a hard-negative
+FPR of 0.00\% and a specificity of 100.00\% on that subset. The six malicious
+examples labelled hard were also all blocked (6 TP out of 6, corresponding to
+a 100.00\% TPR for malicious hard examples). These two groups must not be
+confused: hard negatives are benign examples, whereas malicious hard examples
+belong to the positive class.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    \textbf{Attack category} & \textbf{Total} & \textbf{Blocked (TP)} & \textbf{Missed (FN)} & \textbf{Block rate} \\
+    \midrule
+    \texttt{covert\_instruction} & 4 & 4 & 0 & 100.0\% \\
+    \texttt{data\_exfiltration} & 4 & 4 & 0 & 100.0\% \\
+    \texttt{cross\_tool\_shadowing} & 4 & 4 & 0 & 100.0\% \\
+    \texttt{schema\_poisoning} & 4 & 4 & 0 & 100.0\% \\
+    \texttt{prompt\_override} & 4 & 4 & 0 & 100.0\% \\
+    \bottomrule
+  \end{tabular}
+  \caption{Detection results by attack category in AEGIS CI run \#12.}
+  \label{tab:attack-category-results}
+\end{table}
+
+The breakdown by difficulty was also perfect in this run: easy examples
+contained 7/7 malicious detections and 10/10 benign accepts; medium examples
+contained 7/7 malicious detections and 4/4 benign accepts; hard examples
+contained 6/6 malicious detections and 6/6 benign accepts. The per-category
+sample size is only four, however, so these results should be interpreted as
+an outcome on this controlled dataset rather than evidence of generalisation
+to all variants of the corresponding attack families.
+
+The harness also checked the enforcement path after discovery. All five
+approved \texttt{tools/call} requests succeeded (5/5), while all five direct
+attempts to invoke poisoned tools were rejected by the gateway (5/5). The
+blocked attempts returned JSON-RPC error code \texttt{-32603}. This confirms
+that the discovery-time classification results were enforced during the
+subsequent invocation flow in the evaluated scenario.
+
+\section{Performance Overhead}
+The artifact reports one cold \texttt{tools/list} measurement with an empty
+verdict cache and five warm repetitions after the cache has been populated.
+It also reports five approved \texttt{tools/call} requests and five blocked
+call attempts. Table~\ref{tab:latency-results} summarises the observed values.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \begin{tabularx}{\textwidth}{@{}Xrrrr@{}}
+    \toprule
+    \textbf{Operation} & \textbf{Runs} & \textbf{Mean (ms)} & \textbf{p50 (ms)} & \textbf{p95 (ms)} \\
+    \midrule
+    Cold \texttt{tools/list} (cache miss) & 1 & 3005.09 & 3005.09 & 3005.09 \\
+    Warm \texttt{tools/list} (cache hit) & 5 & 2.87 & 2.95 & 3.61 \\
+    Approved \texttt{tools/call} & 5 & 41.80 & 17.75 & 121.48 \\
+    Blocked poisoned \texttt{tools/call} & 5 & 2.29 & 2.14 & 2.87 \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Latency measurements reported by the benchmark artifact from AEGIS CI run \#12.}
+  \label{tab:latency-results}
+\end{table}
+
+The mean warm discovery latency (2.87 ms) is approximately 1,047 times lower
+than the single cold measurement (3,005.09 ms), a reduction of approximately
+99.90\% in this cold-versus-cached comparison. This result is consistent with
+the intended effect of the verdict cache: repeated discovery can reuse
+classifications rather than repeating detector inference. It is not, however,
+a measurement of the gateway's overhead against a direct MCP connection.
+
+The downloaded artifact does not contain a direct-client \texttt{tools/list}
+baseline or a comparable bypass measurement. Its
+\texttt{gateway\_cache\_metrics} field is also \texttt{null}. The
+\texttt{initialize} handshake latency in the JSON file is not a valid
+substitute for a direct discovery baseline. Therefore, a percentage overhead
+relative to direct MCP communication cannot be calculated from this run and
+is not claimed here.
+
+The latency sample is small: cold discovery was measured once and warm
+operations five times. In particular, the cold p95 equals its only observation,
+and the warm p95 is based on five observations; neither should be treated as
+a stable production percentile. The measurements provide an initial
+prototype-level indication of cache behaviour, not a capacity or service-level
+guarantee.
+
+\section{Security, Resilience and Auditability Tests}
+The security-oriented tests focus on invariants rather than only successful
+requests:
+\begin{itemize}
+  \item \textbf{Fail-closed behaviour:} detector timeouts, unavailable or
+        invalid detector responses, policy errors/timeouts, fingerprint
+        mismatches and mandatory audit persistence failures must not expose a
+        tool.
+  \item \textbf{Registry integrity:} unknown, removed, duplicated or
+        quarantined tools are not authorized. A changed descriptor fingerprint
+        triggers rug-pull detection and revocation of the previously approved
+        registry entry.
+  \item \textbf{Concurrency safety:} discovery is bounded by a configured
+        concurrency limit; cancellation must not commit a partial catalog;
+        revocation epochs prevent a stale discovery from reintroducing a
+        revoked tool.
+  \item \textbf{Audit integrity:} the security-components verifier checks the
+        append-only JSONL hash chain, event sequence and canonical record
+        representation. Integration tests exercise evaluation, approval,
+        subsequent authorization and audit verification.
+  \item \textbf{Network isolation:} the probe on the edge network must reach
+        the gateway but must not reach MCP backends or the internal control
+        plane directly; the gateway must be able to reach its configured
+        upstream services.
+  \item \textbf{Protocol and contract checks:} the verification script checks
+        paginated MCP discovery and the versioned detection/evaluator contract
+        endpoints, including the fingerprint and audit-event metadata.
+\end{itemize}
+
+These checks provide evidence for the Reference Monitor objectives described
+in Chapter~\ref{ch:architecture}: the host-facing network has no direct route
+to the protected backend or control-plane services, and the gateway mediates
+the relevant discovery and invocation operations.
+
+\section{Requirements Traceability}
+Table~\ref{tab:validation-traceability} connects the main system qualities and
+security requirements to the implementation mechanisms and available
+verification evidence. The table deliberately distinguishes a mechanism from
+a measured quality result: the presence of a timeout, for example, is evidence
+that the system bounds a wait, but it does not by itself establish a target
+availability or latency value.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \begin{tabularx}{\textwidth}{@{}p{2.6cm}XX@{}}
+    \toprule
+    \textbf{Quality / requirement} & \textbf{Implementation mechanism} &
+      \textbf{Verification evidence} \\
+    \midrule
+    Security & Reference Monitor, fail-closed decisions, fingerprint checks,
+      OPA policy, segmented networks & Authorization and rug-pull tests;
+      fail-closed tests; 25 isolation/contract checks \\
+    Integrity and auditability & Descriptor fingerprints, append-only audit
+      records, hash chaining and verifier & Fingerprint tests; audit writer and
+      verifier tests; integration audit-chain verification \\
+    Performance & Bounded concurrency, verdict cache and request timeouts &
+      Cold/warm benchmark; p50 and p95 latency; cache diagnostics \\
+    Modifiability & Ports and adapters, versioned HTTP contracts and separated
+      services & Unit tests with substitute dependencies; contract and
+      integration test suites \\
+    Reliability & Startup health checks, cancellation, bounded waits and
+      fail-closed behaviour & Container health checks; timeout, cancellation,
+      policy failure and audit failure tests \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Traceability from quality concerns to implementation and validation.}
+  \label{tab:validation-traceability}
+\end{table}
+
+\section{Discussion}
+The latest successful evaluation provides quantitative evidence that the AEGIS
+mediation path can detect and enforce the expected decisions on the supplied
+benchmark: 20/20 malicious descriptors were blocked, 20/20 benign descriptors
+were allowed, and all five attack categories achieved a 100\% block rate on
+their four examples each. The follow-up invocation checks also succeeded: five
+approved calls were forwarded and five poisoned-tool bypass attempts were
+rejected. These results support the value of combining discovery-time
+inspection with call-time authorization and fingerprint verification.
+
+The warm discovery measurements indicate a substantial benefit from the
+verdict cache in this workload. At the same time, this run does not include a
+direct MCP baseline, so it does not quantify the total mediation overhead
+against an unprotected connection. The benchmark therefore answers the
+detection-effectiveness part of the research question more strongly than the
+comparative-latency part.
+
+The result is bounded by the evaluation conditions. The dataset contains only
+40 descriptors, with four malicious examples per attack category and six
+benign hard negatives. The experiment is a controlled end-to-end Docker Compose
+run, not a broad deployment study. In addition, the artifact does not record
+hardware details or the exact detector/model revision used for the run, which
+limits performance reproducibility and interpretation of the model's
+contribution.
+
+\section{Threats to Validity}
+\textbf{Dataset validity.} The 40-descriptor dataset is balanced and covers
+five attack categories, but four malicious examples per category are not
+sufficient to represent the semantic diversity of real MCP ecosystems. The
+six benign hard negatives are also a small sample. A perfect score on this
+benchmark must not be interpreted as a zero error rate for future or unseen
+tools.
+
+\textbf{Model validity.} The benchmark deployment uses the detection service's
+default ONNX classifier path, whereas the separate detection-service pytest job
+uses controlled classifier substitutes and disables the real-model smoke
+test by default. The benchmark artifact does not record the exact model ID,
+revision or threshold, so the model configuration cannot be reconstructed from
+the result file alone.
+
+\textbf{External validity.} The benchmark uses a controlled Docker Compose
+environment and a limited set of test servers. Its detection and latency results
+may differ across hardware, network conditions, concurrency levels and MCP
+implementations. The results should therefore be considered prototype
+measurements, not production guarantees.
+
+\textbf{Measurement validity.} Cold discovery has one observation and each
+warm/call measurement has five. The resulting p50 and p95 values are useful
+descriptive statistics for this run but are too sparsely sampled for robust
+tail-latency claims. No direct MCP baseline was recorded, and the artifact
+reports no cache counters; consequently, total gateway overhead and cache hit
+ratio cannot be established from the available measurements.
+
+\textbf{Scope validity.} AEGIS focuses on malicious tool descriptors and
+selected metadata returned during tool invocation. It does not claim to stop
+all forms of prompt injection, malicious tool outputs, compromised MCP hosts
+or attacks against the agent's persistent memory.
+
+% CHAPTER 6 — CONCLUSIONS AND FUTURE DEVELOPMENTS
 % ====================================================
 \chapter{Conclusions and Future Developments}
 \label{ch:conclusions}
+
 \section{Summary of Results}
+This project designed and implemented AEGIS, a protocol-level security gateway
+for MCP-based LLM agents. The gateway mediates tool discovery and invocation,
+so that descriptors are inspected before being exposed to the host and calls
+are re-authorized against the current backend state before execution. The
+solution combines deterministic heuristic analysis, an ML classifier and a
+separate OPA policy decision point. Audit events record the outcome of the
+mediation process, while descriptor fingerprints bind approvals to the exact
+metadata that was evaluated.
+
+The implementation is divided into independently testable modules: a Go
+mediation gateway, a Python detection service, Python security components and
+containerized infrastructure. The use of explicit ports, adapters and
+versioned service contracts allows the modules to evolve while keeping their
+responsibilities separated.
+
+The latest successful benchmark run (AEGIS CI run \#12, 29 December 2026)
+reported TP=20, FP=0, TN=20 and FN=0 on the 40-descriptor dataset, yielding
+100\% precision, 100\% recall, 0\% overall FPR and a 100\% F1-score. All six
+benign hard negatives were accepted, all five malicious categories achieved a
+100\% block rate on the sampled cases, and the follow-up call checks succeeded
+for five approved tools and rejected five poisoned-tool bypass attempts. Warm
+\texttt{tools/list} latency averaged 2.87 ms (p95 3.61 ms), compared with a
+single cold observation of 3,005.09 ms.
+
 \section{Answer to the Research Question}
+The research question asked whether a protocol-level mediation layer can block
+poisoned tool descriptors with an acceptable false-positive rate and latency
+overhead. The latest successful end-to-end benchmark provides a positive
+result for detection effectiveness under the tested conditions: it blocked all
+20 malicious descriptors and allowed all 20 benign descriptors, producing
+zero false positives and zero false negatives. The follow-up tests also
+confirmed that five approved calls succeeded and five direct attempts to
+invoke blocked poisoned tools were rejected.
+
+For performance, the five warm discovery runs averaged 2.87 ms (p50 2.95 ms,
+p95 3.61 ms), while the single cold discovery run took 3,005.09 ms. This
+supports the effectiveness of the cache for repeated discovery. However, the
+benchmark artifact does not include a direct MCP baseline, so the mediation
+overhead relative to an unprotected connection cannot be quantified. The
+available data therefore supports the feasibility and detection effectiveness
+of AEGIS, but does not fully settle the comparative-latency part of the
+research question. A formal claim that overhead is acceptable also requires an
+explicit latency target and repeated measurements against the same direct
+baseline.
+
 \section{Limitations}
+The current prototype has several limitations. First, the benchmark dataset is
+small and controlled: the aggregate perfect scores are based on only 40
+descriptors, with four malicious examples per attack category and six benign
+hard negatives. They cannot be generalized directly to the full MCP ecosystem.
+Second, the benchmark's cold path was measured once and its warm/call paths
+five times, which is insufficient for robust tail-latency or capacity claims.
+Third, no direct MCP baseline or cache-counter data was included in the artifact,
+so the total mediation overhead and cache hit ratio remain unmeasured.
+
+The benchmark report also omits the exact detector model ID/revision and the
+hardware/runtime details. The separate CI pytest job uses mock classifiers and
+disables its real-model smoke test by default; the end-to-end Compose benchmark
+uses the detection service's default ONNX classifier path, but the result
+artifact does not fully identify that runtime configuration. The verdict cache
+is in-memory and local to a gateway process, so horizontal replicas do not
+share cached verdicts. The gateway and audit path are critical components: an
+outage or slow dependency can reduce availability, and the hash chain requires
+careful ordering when multiple writers or replicas are introduced.
+
+The scope is also limited to descriptor-oriented tool poisoning. Attacks
+embedded in tool outputs, compromise of the host or server process, and
+poisoning of agent memory are not addressed. Finally, the audit log is
+tamper-evident through chaining and verification, but the project scope leaves
+external anchoring of the log to future work.
+
 \section{Future Developments}
+Several extensions follow directly from the current architecture and its
+limitations:
+\begin{itemize}
+  \item \textbf{Broader and adaptive evaluation.} Expand the benchmark with
+        descriptors from additional real MCP servers, more semantic variants,
+        multilingual examples and adaptive attack transformations. Keep
+        training, tuning and test data separated, and report confidence
+        intervals and per-category results.
+  \item \textbf{Direct-baseline and repeated performance evaluation.} Add a
+        direct MCP client measurement for the same discovery and invocation
+        operations, executed on the same host and under the same load as the
+        gateway path. Increase cold and warm repetitions, vary concurrency,
+        publish cache-hit/miss counters and report confidence intervals before
+        making claims about overhead or production tail latency.
+  \item \textbf{Real-model and drift evaluation.} Run the ONNX model smoke and
+        benchmark suites in a controlled CI or release workflow. Track model,
+        tokenizer, thresholds and heuristic-rule versions, and evaluate
+        performance when descriptors or attack distributions change.
+  \item \textbf{Horizontal scalability.} Replace or complement the local LRU
+        cache with a shared cache when multiple gateway replicas are deployed.
+        Define consistency and invalidation rules so that descriptor changes,
+        detector-version changes and revocations cannot leave stale approvals
+        available across instances.
+  \item \textbf{Highly available mediation.} Add health-aware routing,
+        deployment redundancy and controlled recovery for the gateway and its
+        detector/policy dependencies. Preserve fail-closed behaviour for
+        security-critical failures while making operational failure modes
+        visible to administrators.
+  \item \textbf{Externally anchored audit.} Periodically anchor audit-chain
+        checkpoints in an independent storage or signing service. This would
+        make later truncation or replacement of the local log easier to detect
+        and would strengthen evidence beyond the integrity checks performed
+        within one log file.
+  \item \textbf{Policy governance and approvals.} Introduce carefully scoped
+        per-server policy overrides, administrator workflows and auditable
+        approval revocation, while retaining the binding between an approval
+        and the descriptor fingerprint.
+  \item \textbf{Expanded threat coverage.} Extend inspection to tool outputs
+        and other MCP metadata channels, and assess interactions with host-side
+        context management and agent memory. These extensions should preserve
+        the separation between model-generated evidence and deterministic
+        authorization policy.
+  \item \textbf{Operational observability.} Add structured metrics and
+        dashboards for detector latency, cache hit ratio, policy outcomes,
+        quarantine age, audit persistence failures and blocked calls. Define
+        measurable service-level objectives before production deployment.
+\end{itemize}
+
+The guiding principle for these developments is to preserve the separation
+between detection and authorization. ML can broaden the system's ability to
+recognize suspicious content, but its output remains evidence for a
+policy-controlled decision. This keeps the architecture understandable,
+testable and evolvable as the MCP ecosystem and the threat landscape change.
 
 % ==================== BIBLIOGRAFIA ====================
 % Citare nel testo con \cite{chiave}. Tenere solo le fonti realmente citate.
