@@ -54,8 +54,8 @@
 
 \pagenumbering{roman}
 
-% \begin{abstract}
-% \end{abstract}
+\begin{abstract}
+\end{abstract}
 
 \tableofcontents
 \listoffigures
@@ -95,24 +95,27 @@ the agent and the MCP servers. Its objectives are to:
 \begin{itemize}
   \item inspect every tool descriptor before it reaches the model;
   \item apply a deterministic policy that allows, denies or quarantines each tool;
-  \item record every decision in a tamper-evident audit log;
+  \item record decisions in an audit trail, protecting policy decisions with a
+        hash chain;
   \item evaluate detection effectiveness and latency overhead in a
         reproducible way.
 \end{itemize}
-The scope is a minimum viable product focused on tool descriptors. External
-anchoring of the audit log and per-server overrides of the fail-closed default
-are left to future work.
+The scope is a minimum viable product focused on tool descriptors, using the
+Streamable HTTP transport. External anchoring of the audit log, a hash chain for
+the gateway's own log and per-server overrides of the fail-closed default are
+left to future work.
 
 \section{Contributions}
 The main contributions of this work are:
 \begin{itemize}
   \item an architecture based on the reference monitor principle, which
         separates the component proposing a verdict from the one taking the
-        decision;
+        decision, with a quarantine that requires human approval;
   \item a gateway written in Go that mediates MCP traffic without requiring
-        changes to hosts or servers;
-  \item a detection pipeline combining heuristic rules with a machine learning
-        classifier;
+        changes to hosts or servers, and re-verifies each tool at invocation
+        time;
+  \item a detection pipeline combining heuristic rules with a pre-trained machine
+        learning classifier;
   \item a containerised environment to reproduce the evaluation.
 \end{itemize}
 
@@ -193,11 +196,15 @@ The works above suggest that rules alone are easy to evade, agent-side defences
 require access to the model or the agent, and several intermediaries focus on
 tool invocation. AEGIS positions itself at \emph{discovery time}: it acts as a
 reference monitor~\cite{anderson1972} on \texttt{tools/list}, so that a
-suspicious descriptor can be removed before it reaches the model. It combines
+suspicious descriptor can be removed before it reaches the model. The inspection
+covers titles, descriptions and the textual content of input and output schemas.
+On each \texttt{tools/call}, the gateway also fetches the catalogue again and
+compares descriptor fingerprints, blocking tools that changed after approval
+(rug pull). AEGIS combines
 heuristics with a classifier, leaves the final decision to a separate
 deterministic policy, denies by default when the detector fails, following the
-principle of fail-safe defaults~\cite{saltzer1975}, and records decisions in a
-hash-chained log. This combination is an engineering contribution rather than a
+principle of fail-safe defaults~\cite{saltzer1975}, and records policy decisions
+in a hash-chained log. This combination is an engineering contribution rather than a
 new detection technique. Injections in tool outputs and poisoning of the
 agent's memory are outside its scope.
 
@@ -231,11 +238,11 @@ well-defined area of the repository (Table~\ref{tab:workstreams}).
     \textbf{Workstream} & \textbf{Owner} & \textbf{Responsibility} \\
     \midrule
     Gateway core & Laporta S. & MCP proxy, interceptor, verdict cache \\
-    Detection & Fidanza M. & Heuristics, classifier, detection service API \\
-    Policy and audit & Rinaldi G. & Policy engine integration, decision logic,
+    Detection & Fidanza M. & Heuristics, pre-trained classifier, dataset preparation, detection service API \\
+    Policy and audit & Rinaldi G. & Policy engine integration, decision logic, quarantine,
       hash-chained log \\
     Infrastructure and evaluation & Totaro G. & Docker Compose, CI, benchmark
-      import, MCP servers, evaluation harness \\
+      dataset, MCP servers, evaluation harness \\
     \bottomrule
   \end{tabularx}
   \caption{Workstreams and responsibilities.}
@@ -309,21 +316,25 @@ environment to every member. The main practices are:
         integration, so that conflicts are solved by the author of the change;
         branches shared with others are not rewritten;
   \item integration into the main branch through reviewed pull requests;
-  \item continuous integration running tests, the Go race detector and the
-        checks on dependency rules.
+  \item continuous integration building and testing the Go gateway and the
+        Python services, verifying network isolation and running the evaluation
+        harness.
 \end{itemize}
 
 \section{Risk Management}
 The two most significant risks are integration and scalability. The codebase is
 large for a four-person team and a short schedule: it spans several services,
-two languages, shared schemas and a container topology. Modules that pass their
+two programming languages and a policy language, shared schemas
+and a container topology. Modules that pass their
 own tests may still fail together, because of mismatched contracts, timeouts or
 network configuration.
 
 The gateway is also infrastructure code on the path of every MCP message, so it
 must scale well. It is a potential bottleneck and single point of failure;
 concurrent sessions expose it to data races and resource leaks; a slow detector
-can cause requests to pile up. Scaling out is not immediate either: an in-memory
+can cause requests to pile up. Two safety choices also have a cost: every
+\texttt{tools/call} re-reads the backend catalogue, and discovery fails as a
+whole if one backend does not answer. Scaling out is not immediate either: an in-memory
 verdict cache is local to each instance, and a hash-chained log needs a single
 ordering of events. Table~\ref{tab:risks} summarises the main risks.
 
@@ -336,14 +347,14 @@ ordering of events. Table~\ref{tab:risks} summarises the main risks.
     Integration failures between modules & High & High &
       Early contracts, contract tests, stubs, early end-to-end flow, CI \\
     Gateway as a performance bottleneck & Medium & High &
-      No detection on \texttt{tools/call}, verdict caching, timeouts,
+      No classification on \texttt{tools/call}, verdict caching, timeouts,
       latency measurements \\
     Concurrency defects and resource leaks & Medium & High &
-      Race detector, explicit cancellation, small core \\
+      Bounded concurrency, explicit cancellation, concurrency tests, small core \\
     Limited horizontal scalability & Medium & Medium &
       Single instance in the prototype; limitation stated explicitly \\
     Detector accuracy & Medium & High &
-      Heuristics plus classifier, fail-closed default, separate test data \\
+      Heuristics plus classifier, fail-closed default, benign hard negatives \\
     MCP SDK and protocol evolution & Medium & Medium &
       Protocol isolated behind adapters, pinned versions \\
     Schedule overrun & High & High &
@@ -355,14 +366,18 @@ ordering of events. Table~\ref{tab:risks} summarises the main risks.
 \end{table}
 
 \section{Evaluation Method}
-The prototype is evaluated on a labelled set of benign and poisoned tool
-descriptors, kept separate from the data used to train or tune the detector.
-Detection is measured through precision, recall and false-positive rate. The
-cost of mediation is measured as 95th percentile latency, comparing the gateway
-with a direct connection and distinguishing cache hits from misses. Functional
-tests verify the fail-closed behaviour, network isolation and the detection of
-tampering in the audit log. Dependencies are pinned and the environment is
-containerised to make the runs repeatable.
+The end-to-end evaluation uses a hand-crafted benchmark of 40 tool descriptors:
+20 benign, including 6 hard negatives, and 20 malicious, spread over five attack
+categories. An evaluation harness, connected only to the gateway, measures the
+true-positive rate, false-positive rate, precision and F1-score, the latency of
+\texttt{tools/list} with a cold and a warm cache and that of
+\texttt{tools/call}, and checks that blocked tools cannot be invoked. The
+detection pipeline is also measured on a validation split derived from MCPTox;
+since the thresholds were validated on the same split, those figures are not an
+independent test. Automated tests and scripts cover the fail-closed behaviour,
+network isolation and the detection of tampering in the audit log. The
+environment is containerised, and the model revision and policy engine version
+are pinned to make the runs repeatable.
 
 % ====================================================
 \chapter{Requirements, Architecture and Architectural Styles, and Technology Stack}
