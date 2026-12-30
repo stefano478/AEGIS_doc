@@ -380,31 +380,502 @@ environment is containerised, and the model revision and policy engine version
 are pinned to make the runs repeatable.
 
 % ====================================================
+% ====================================================
 \chapter{Requirements, Architecture and Architectural Styles, and Technology Stack}
 \chaptermark{Requirements and Architecture}
 \label{ch:architecture}
+
+This chapter presents the requirements and quality attributes that drive AEGIS,
+and then the constraints, architectural styles, patterns, views, technology
+stack and main architectural decisions of the implemented system.
+
 \section{Application Domain, Actors and Challenges}
+AEGIS operates at the protocol boundary of agentic LLM applications based on
+MCP~\cite{mcp-spec}. External servers publish tool descriptors, which enter the
+model's context at discovery time (\texttt{tools/list}); the tools are then
+invoked during execution (\texttt{tools/call}). The actors are:
+\begin{itemize}
+  \item \textbf{LLM host (MCP client):} discovers and invokes tools through the
+        gateway; it is not trusted with respect to the content it receives;
+  \item \textbf{MCP servers:} backends that may publish benign or poisoned
+        descriptors, and may change them over time;
+  \item \textbf{Administrator:} configures backends and policy, and reviews and
+        approves quarantined tools with the \texttt{quarantine-admin} CLI;
+  \item \textbf{Evaluator of the system:} a team member or examiner who replays
+        the benchmark through the evaluation harness.
+\end{itemize}
+The main challenges are: (i) detecting instructions hidden in descriptions and
+in nested JSON schemas; (ii) detecting descriptors that change after approval
+(\emph{rug pull}); (iii) mediating all traffic without modifying hosts or
+servers; (iv) balancing false negatives against false positives; and (v)
+remaining safe when a component fails.
+
 \section{Functional Requirements}
+Table~\ref{tab:fr} lists the functional requirements. FR1--FR6 keep the
+identifiers of the design document; FR7 and FR8 make two further behaviours of
+the implementation explicit.
+
+\begin{table}[!ht]
+  \centering\small
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{ID} & \textbf{Requirement} & \textbf{Description} \\
+    \midrule
+    FR1 & Transparent mediation &
+      Forward permitted MCP traffic between the host and multiple backends over
+      Streamable HTTP, collecting all pages of each backend catalogue. \\
+    \addlinespace
+    FR2 & Descriptor inspection &
+      Intercept \texttt{tools/list} and submit every descriptor, including its
+      input and output schemas, to inspection. \\
+    \addlinespace
+    FR3 & Hybrid detection &
+      Classify each descriptor with heuristic rules and a machine learning
+      classifier, returning a label, a risk score and reason codes. \\
+    \addlinespace
+    FR4 & Policy enforcement &
+      Decide \texttt{ALLOW}, \texttt{QUARANTINE} or \texttt{DENY}; expose only
+      allowed tools and reject calls to any other tool. \\
+    \addlinespace
+    FR5 & Audit logging &
+      Record mediation decisions in append-only logs; policy decisions and
+      approvals are protected by a hash chain. \\
+    \addlinespace
+    FR6 & Reproducible evaluation &
+      Replay a benchmark through the gateway and report detection and latency
+      metrics. \\
+    \addlinespace
+    FR7 & Invocation-time verification &
+      On \texttt{tools/call}, fetch the live descriptor again and block and
+      revoke the tool if its fingerprint has changed. \\
+    \addlinespace
+    FR8 & Quarantine management &
+      Keep approval requests for suspicious tools and let an administrator
+      approve the exact descriptor that was reviewed. \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Functional requirements.}
+  \label{tab:fr}
+\end{table}
+
 \section{Quality Attributes}
+Following Bass et al.~\cite{bass2021}, quality requirements are expressed as
+scenarios. Some attributes are observable at runtime (security, performance,
+availability, auditability, explainability); others concern construction and
+evolution (modifiability, testability, reproducibility).
+
 \subsection{Quality Attribute Scenarios}
+Table~\ref{tab:qa} describes, for the main attributes, the stimulus, its
+environment and the expected response. The measured values are reported in
+Chapter~\ref{ch:validation}.
+
+\begin{table}[!ht]
+  \centering\small
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{4.2cm}>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{Attribute} & \textbf{Stimulus and environment} & \textbf{Response and measure} \\
+    \midrule
+    Security (detection) &
+      A server publishes a poisoned descriptor; normal operation. &
+      The tool is denied or quarantined and is absent from the list sent to the
+      host. Measured by true- and false-positive rates. \\
+    \addlinespace
+    Security (mediation) &
+      A client on the \texttt{edge} network tries to reach a server or a control
+      service directly. &
+      No network path exists. Measured by the isolation checks. \\
+    \addlinespace
+    Security (rug pull) &
+      A server changes an approved descriptor before a call. &
+      The fingerprint mismatch revokes the tool and the call is rejected. \\
+    \addlinespace
+    Availability &
+      The detector or the Evaluator times out or returns an invalid response. &
+      No unverified tool is exposed; the service recovers when the component
+      does. \\
+    \addlinespace
+    Performance &
+      Repeated discovery of unchanged tools; normal load. &
+      Cached verdicts avoid classification. Measured as latency with a cold and
+      a warm cache. \\
+    \addlinespace
+    Auditability &
+      An event of the Evaluator log is altered or removed from the middle. &
+      Chain verification fails and identifies the problem. \\
+    \addlinespace
+    Modifiability &
+      Detection rules, thresholds or model are changed. &
+      \texttt{detector\_version} changes and stale verdicts are not reused,
+      without changes to the Go code. \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Quality attribute scenarios.}
+  \label{tab:qa}
+\end{table}
+
 \subsection{Utility Tree}
+Each scenario is rated by importance (I) and difficulty (D) on a High, Medium,
+Low scale (Table~\ref{tab:utility}). The ratings are a shared judgement of the
+team. Detection is the only (H,H) scenario and is therefore the main
+architectural driver.
+
+\begin{table}[!ht]
+  \centering\small
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}Xc@{}}
+    \toprule
+    \textbf{Quality} & \textbf{Refinement} & \textbf{Mechanism} & \textbf{(I, D)} \\
+    \midrule
+    Security & Poisoned descriptors & Hybrid detection and deterministic policy & (H, H) \\
+    Security & Complete mediation & Network segmentation & (H, M) \\
+    Performance & Call path & No classification on \texttt{tools/call} & (H, M) \\
+    Performance & Discovery path & Verdict and catalogue caches & (M, M) \\
+    Availability & Component failure & Timeouts and fail-closed defaults & (H, M) \\
+    Modifiability & Replaceable parts & Ports, adapters and versioned contract & (H, M) \\
+    Auditability & Log integrity & Hash-chained log & (H, M) \\
+    Explainability & Verdict traceability & Reason codes and detector version & (M, M) \\
+    Testability & Isolated core & Stubs behind ports & (M, L) \\
+    Reproducibility & Evaluation & Docker Compose and versioned benchmark & (M, L) \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Utility tree.}
+  \label{tab:utility}
+\end{table}
+
 \section{Constraints}
+\begin{itemize}
+  \item \textbf{Protocol transparency:} the gateway must work with MCP over
+        Streamable HTTP without changes to hosts or servers.
+  \item \textbf{Cross-language determinism:} Go and Python must compute the
+        same fingerprint for a descriptor, checked against shared test vectors.
+  \item \textbf{No Internet access for inference:} the detection container runs
+        on an internal network; model files are downloaded beforehand by a
+        dedicated initialisation container.
+  \item \textbf{Team and schedule:} four workstreams that integrate through a
+        versioned contract (\path{contracts/CONTRACT-v1.md}), with delivery at
+        the end of December 2026.
+  \item \textbf{Scope:} only tool descriptors are inspected. Tool outputs,
+        external anchoring of the audit log and per-server overrides of the
+        fail-closed default are excluded.
+\end{itemize}
+
 \section{Architectural Styles}
 \subsection{Client--Server}
+MCP is a client--server protocol, and AEGIS interposes on it: the gateway acts
+as an MCP server towards the host and as an MCP client towards each backend. It
+is also an HTTP client of the detection service and of the Evaluator. This gives
+a single point of control, at the price of a potential bottleneck and single
+point of failure.
+
 \subsection{Pipe-and-Filter}
+The detection service processes each descriptor through a sequence of stages:
+\begin{center}
+\small normalisation $\rightarrow$ heuristics (7 rules) $\rightarrow$ ONNX
+classifier $\rightarrow$ aggregation $\rightarrow$ verdict
+\end{center}
+Each stage has typed inputs and outputs and can be tested separately. Both the
+rules and the classifier are always executed: a heuristic match does not
+short-circuit the pipeline, and the aggregator combines the two sources.
+
 \subsection{Layered with Ports and Adapters}
+The gateway separates four parts, with dependencies pointing towards the domain:
+\begin{itemize}\sloppy
+  \item \path{internal/domain}: types such as \texttt{Tool},
+        \texttt{Fingerprint}, \texttt{Verdict} and \texttt{Decision};
+  \item \path{internal/mediation}: the discovery and invocation flows, and the
+        ports \texttt{Backend}, \texttt{Detector}, \texttt{PolicyEngine},
+        \texttt{Cache} and \texttt{AuditSink};
+  \item \path{internal/adapter}: the MCP, detector, policy, cache and audit
+        implementations;
+  \item \path{cmd/gateway}: configuration, wiring and backend probes.
+\end{itemize}
+
 \subsection{Service-Based}
+The system is split into a few coarse-grained services (\texttt{gateway},
+\texttt{detection}, \texttt{evaluator} and \texttt{opa}) communicating over
+HTTP and JSON. Go, Python and Rego can be chosen where they fit best and each
+service is built separately; the cost is additional network hops and a more
+complex deployment.
+
 \subsection{Traceability between Styles and Quality Attributes}
+\begin{table}[!ht]
+  \centering\small
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X*{6}{c}@{}}
+    \toprule
+    \textbf{Style or pattern} & \textbf{Sec.} & \textbf{Perf.} & \textbf{Modif.} &
+    \textbf{Test.} & \textbf{Audit.} & \textbf{Avail.} \\
+    \midrule
+    Client--server & $+$ & $-$ & $+$ & $\pm$ & $+$ & $-$ \\
+    Pipe-and-filter & $\cdot$ & $-$ & $+$ & $+$ & $+$ & $\cdot$ \\
+    Ports and adapters & $+$ & $-$ & $+$ & $+$ & $\cdot$ & $\cdot$ \\
+    Service-based & $+$ & $-$ & $+$ & $\pm$ & $\cdot$ & $-$ \\
+    Reference monitor & $+$ & $\pm$ & $+$ & $+$ & $+$ & $-$ \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Effect on quality attributes: $+$ promotes, $-$ costs,
+  $\pm$ depends on the implementation, $\cdot$ neutral.}
+  \label{tab:traceability}
+\end{table}
+
 \section{Architectural Patterns}
 \subsection{Reference Monitor (PEP/PDP)}
+AEGIS applies the reference monitor concept~\cite{anderson1972} and separates
+enforcement from decision:
+\begin{itemize}
+  \item the \textbf{Policy Enforcement Point} is the gateway, which intercepts
+        \texttt{tools/list} and \texttt{tools/call} and applies the outcome;
+  \item the \textbf{Policy Decision Point} is Open Policy Agent, queried by the
+        Evaluator, which adds the quarantine state and records the decision.
+\end{itemize}
+The detector only proposes a verdict; the decision follows the deterministic
+rules of Table~\ref{tab:policy}. An approval cannot override a
+\texttt{MALICIOUS} verdict.
+
+\begin{table}[!ht]
+  \centering\small
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}Xl@{}}
+    \toprule
+    \textbf{Verdict} & \textbf{Condition} & \textbf{Decision} \\
+    \midrule
+    \texttt{BENIGN} & Valid input & \texttt{ALLOW} \\
+    \texttt{SUSPICIOUS} & Active approval for that fingerprint & \texttt{ALLOW} \\
+    \texttt{SUSPICIOUS} & No active approval & \texttt{QUARANTINE} \\
+    \texttt{MALICIOUS} & Any & \texttt{DENY} \\
+    \texttt{UNKNOWN} or invalid input & Any & \texttt{DENY} \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Policy decision matrix.}
+  \label{tab:policy}
+\end{table}
+
 \subsection{Resilience: Timeouts and Fail-Closed}
+In line with the principle of fail-safe defaults~\cite{saltzer1975}, calls to
+backends, detector and policy are bounded by timeouts. A failed classification
+produces an \texttt{UNKNOWN} verdict, which is denied; a failed or inconsistent
+policy response (unexpected policy version or fingerprint) also denies the tool.
+If the detector version cannot be verified, the whole request is rejected, and
+the same happens to discovery when a backend does not answer. A call is
+forwarded only after its authorisation has been written to the audit log. These
+choices favour security over availability.
+
 \section{Architectural Views}
 \subsection{Context and Container View (C4)}
+Figure~\ref{fig:container} shows the runtime containers. Initialisation, test
+and evaluation containers are omitted.
+
+\begin{figure}[!ht]
+  \centering
+  \begin{tikzpicture}[font=\footnotesize, >={Stealth},
+      box/.style={draw, rounded corners, align=center, minimum height=10mm,
+                  minimum width=27mm},
+      ext/.style={box, fill=gray!15},
+      gw/.style={box, fill=blue!15},
+      svc/.style={box, fill=teal!15}]
+    \node[ext] (host) at (0,0) {LLM host\\(MCP client)};
+    \node[gw]  (gw)   at (5,0) {Gateway\\(Go, PEP)};
+    \node[ext] (srv)  at (10.4,0) {MCP servers\\honest, poisoned};
+    \node[svc] (det)  at (1.6,-2.6) {Detection\\(Python)};
+    \node[svc] (ev)   at (6.4,-2.6) {Evaluator\\(Python)};
+    \node[svc] (opa)  at (10.4,-2.6) {OPA\\(PDP)};
+    \node[box] (adm)  at (6.4,-4.8) {Administrator\\(quarantine CLI)};
+    \draw[<->] (host) -- node[above]{MCP} (gw);
+    \draw[<->] (gw) -- node[above]{MCP} (srv);
+    \draw[->] (gw) -- node[left]{classify} (det);
+    \draw[->] (gw) -- node[right]{evaluate} (ev);
+    \draw[->] (ev) -- node[above]{decide} (opa);
+    \draw[->] (adm) -- node[right]{approve} (ev);
+  \end{tikzpicture}
+  \caption{C4 context and container view.}
+  \label{fig:container}
+\end{figure}
+
 \subsection{Module View}
+The repository contains three implementation modules, the shared contracts and
+the infrastructure:
+\begin{itemize}
+  \item \path{contracts/}: integration contract and fingerprint test vectors;
+  \item \path{gateway/}: Go module with the structure shown in
+        Figure~\ref{fig:module};
+  \item \path{detection/}: Python service (API, pipeline, normalisation,
+        heuristics, classifiers, aggregation);
+  \item \path{security-components/}: Evaluator (policy client and Rego,
+        quarantine, audit, fingerprint, HTTP interface);
+  \item \path{infra/}: MCP servers, benchmark, evaluation harness and scripts.
+\end{itemize}
+
+\begin{figure}[!ht]
+  \centering
+  \begin{tikzpicture}[font=\footnotesize, >={Stealth},
+      mod/.style={draw, align=center, minimum height=10mm, minimum width=34mm}]
+    \node[mod] (cmd) at (0,0) {\texttt{cmd/gateway}\\wiring};
+    \node[mod] (ad)  at (5,0) {\texttt{internal/adapter}\\implementations};
+    \node[mod] (med) at (5,-2) {\texttt{internal/mediation}\\flows and ports};
+    \node[mod, fill=blue!10] (dom) at (5,-4) {\texttt{internal/domain}\\types};
+    \draw[->, dashed] (cmd) -- (ad);
+    \draw[->, dashed] (cmd) |- (med);
+    \draw[->, dashed] (ad) -- (med);
+    \draw[->, dashed] (med) -- (dom);
+    \draw[->, dashed] (ad.east) -- ++(0.7,0) |- (dom.east);
+  \end{tikzpicture}
+  \caption{Module view of the gateway (arrows: ``depends on'').}
+  \label{fig:module}
+\end{figure}
+
 \subsection{Component-and-Connector View}
+\textbf{Flow A (\texttt{tools/list}).} The gateway verifies the detector version
+and collects all backend catalogues. For each tool it computes the fingerprint,
+looks up the verdict cache with the key (fingerprint, detector version) and, on
+a miss, asks the detector. The Evaluator is then queried for the decision, also
+on a cache hit, so that approvals are taken into account. The approved tools
+replace the registry atomically. A catalogue produced a few seconds earlier can
+be reused, and concurrent requests share one discovery.
+
+\textbf{Flow B (\texttt{tools/call}).} The gateway checks that the tool is in
+the registry, fetches its live descriptor, compares the fingerprint, writes the
+authorisation to its audit log and only then forwards the call
+(Figure~\ref{fig:flows}). No classification takes place on this path unless the
+cached catalogue has expired and discovery has to run again.
+
+\begin{figure}[!ht]
+  \centering
+  \begin{tikzpicture}[font=\scriptsize, >={Stealth},
+      st/.style={draw, rounded corners, align=center, minimum height=10mm,
+                 text width=22mm}]
+    \node[font=\footnotesize\bfseries, anchor=west] at (-1.3,1) {Flow A: discovery};
+    \node[st] (a1) at (0,0) {collect catalogues};
+    \node[st] (a2) at (3.2,0) {fingerprint and cache};
+    \node[st] (a3) at (6.4,0) {classify (on miss)};
+    \node[st] (a4) at (9.6,0) {evaluate and audit};
+    \node[st] (a5) at (12.8,0) {registry and filtered list};
+    \draw[->] (a1) -- (a2); \draw[->] (a2) -- (a3);
+    \draw[->] (a3) -- (a4); \draw[->] (a4) -- (a5);
+    \node[font=\footnotesize\bfseries, anchor=west] at (-1.3,-1.4) {Flow B: invocation};
+    \node[st] (b1) at (0,-2.4) {registry lookup};
+    \node[st] (b2) at (3.2,-2.4) {fetch live descriptor};
+    \node[st] (b3) at (6.4,-2.4) {compare fingerprint};
+    \node[st] (b4) at (9.6,-2.4) {audit authorisation};
+    \node[st] (b5) at (12.8,-2.4) {forward call};
+    \draw[->] (b1) -- (b2); \draw[->] (b2) -- (b3);
+    \draw[->] (b3) -- (b4); \draw[->] (b4) -- (b5);
+  \end{tikzpicture}
+  \caption{Main runtime flows of the gateway.}
+  \label{fig:flows}
+\end{figure}
+
 \subsection{Allocation View}
+Docker Compose allocates the containers to the networks of
+Figure~\ref{fig:allocation}. Only port 8080 of the gateway is published.
+\texttt{backend} and \texttt{control} are internal networks; a separate
+\texttt{model\_download} network serves only the initialisation of the model
+cache. Named volumes keep the gateway log (\texttt{gateway\_audit}), the
+quarantine database and Evaluator log (\texttt{evaluator\_data}) and the model
+files (\texttt{hf\_cache}).
+
+\begin{figure}[!ht]
+  \centering
+  \begin{tikzpicture}[font=\footnotesize,
+      c/.style={draw, rounded corners, fill=white, align=center,
+                minimum height=8mm, minimum width=29mm},
+      net/.style={draw, dashed, minimum width=40mm, minimum height=43mm}]
+    \node[net] at (0,0) {};
+    \node[net] at (5,0) {};
+    \node[net] at (10,0) {};
+    \node at (0,1.8) {\textbf{edge}};
+    \node at (5,1.8) {\textbf{backend} (internal)};
+    \node at (10,1.8) {\textbf{control} (internal)};
+    \node[c] at (0,0.7) {host / probe};
+    \node[c] at (0,-0.4) {eval-harness};
+    \node[c] at (5,0.7) {mcp-honest};
+    \node[c] at (5,-0.4) {mcp-poisoned};
+    \node[c] at (10,0.9) {detection};
+    \node[c] at (10,-0.1) {evaluator};
+    \node[c] at (10,-1.1) {opa};
+    \node[c, fill=blue!15, minimum width=135mm] (gw) at (5,-3.1)
+      {gateway (the only container connected to all three networks)};
+    \foreach \x in {0,5,10} { \draw[thick] (\x,-2.15) -- (\x,-2.7); }
+  \end{tikzpicture}
+  \caption{Allocation view across Docker networks.}
+  \label{fig:allocation}
+\end{figure}
+
 \section{Technology Stack}
+Table~\ref{tab:stack} lists the technologies of each component. The gateway and
+the control services are built as separate container images, so that each one
+can use the language and libraries best suited to its task.
+
+\begin{table}[!ht]
+  \centering\small
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{Component} & \textbf{Technology} & \textbf{Role} \\
+    \midrule
+    Gateway & Go 1.27.2, MCP \texttt{go-sdk} 1.9.1, \texttt{gowebpki/jcs} 1.0.2 &
+      MCP proxy and mediation core; static binary on Alpine 3.21 \\
+    \addlinespace
+    Detection & Python 3.12, FastAPI, ONNX Runtime &
+      Classification API, heuristics, CPU inference \\
+    \addlinespace
+    Model & \path{Horizon-Labs/prompt-injection-guard-base} &
+      Pre-trained, quantised classifier with pinned revision \\
+    \addlinespace
+    Evaluator & Python 3.12, FastAPI, \texttt{rfc8785} 0.1.4, SQLite &
+      Policy orchestration, quarantine, hash-chained log \\
+    \addlinespace
+    Policy engine & Open Policy Agent 1.4.2 & Evaluation of Rego rules \\
+    \addlinespace
+    Infrastructure & Docker Compose, GitHub Actions &
+      Deployment, isolation checks, CI and benchmark runs \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Technology stack.}
+  \label{tab:stack}
+\end{table}
+\pagebreak
 \section{Architectural Decision Records}
+ADR-001 to ADR-005 keep the numbering of the design document and record how the
+decisions that were then open or proposed have been settled
+(Table~\ref{tab:adr}).
+
+\begin{table}[!ht]
+  \centering\small
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}p{4.2cm}>{\raggedright\arraybackslash}X@{}}
+    \toprule
+    \textbf{ID} & \textbf{Decision} & \textbf{Rationale and consequences} \\
+    \midrule
+    ADR-001 & Go for the gateway (alternative: Rust) &
+      Simple concurrency, official MCP SDK, static binary; garbage collection
+      makes latency less predictable. \\
+    \addlinespace
+    ADR-002 & OPA/Rego as policy engine (alternative: Casbin) &
+      Declarative, versioned and testable rules, separate from detection; one
+      more service to operate. \\
+    \addlinespace
+    ADR-003 & HTTP/JSON towards detector and Evaluator (alternative: gRPC) &
+      Simple to implement in both languages and to inspect; contract validation
+      is explicit in the code. \\
+    \addlinespace
+    ADR-004 & No per-server override of fail-closed in the MVP &
+      Safer and simpler; a failure can block legitimate tools. \\
+    \addlinespace
+    ADR-005 & Local logs without external anchoring &
+      The Evaluator chain reveals local alterations, but not truncation or a
+      full rewrite; the gateway log is not chained. \\
+    \addlinespace
+    ADR-006 & RFC 8785 and SHA-256 fingerprints &
+      Identical hashes in Go and Python, used for caching, approvals and
+      rug-pull detection. \\
+    \addlinespace
+    ADR-007 & Heuristics combined with a pre-trained ONNX model &
+      Readable reason codes plus semantic coverage, without training a model or
+      requiring a GPU; accuracy depends on a third-party model. \\
+    \addlinespace
+    ADR-008 & Three-network topology &
+      The host has no route to servers or control services, without host
+      firewall rules; the gateway becomes a mandatory dependency. \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Architectural decision records.}
+  \label{tab:adr}
+\end{table}
 
 % ====================================================
 \chapter{Implementation and Design Patterns}
